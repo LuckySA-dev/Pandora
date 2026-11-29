@@ -155,6 +155,10 @@ Verification
 - [x] 2026-11-26: `python -m pytest` → **88 passed**; `python scripts/mvp_check.py` → **25/25**; `python -m ruff check pandora tests scripts lab` clean (run with `.venv\Scripts\python.exe`)
 - [x] `python -m pandora --preflight` checks a laptop for a real run (python/venv, library versions, secrets, NIC, ports 67/69/162/80, ranges, Npcap, firewall, consoles, SNMP AES, SSH to classic IOS, agent)
 - [x] 2026-11-25 (containerlab, not re-run on 11-26): `clab_check.py` small 9/9, `ztp_check.py` 6/6, medium 16/16, large (40 IOL) 16/16
+- [x] 2026-11-29 re-run on today's code: medium **16/16**, `ztp_check.py` **6/6** (small/large not re-run). Two fixes on the way:
+  the drift check shut the reserved mgmt port, which since `finish` moves a box to its mgmt address is PandoraBox's
+  own path (now it edits that port's description); `mgmt.retire` gave the SSH greeting one 2 s try and 2 of 10 busy
+  members missed it right after the design (now 3 tries of 5 s; still keeps the address when unreachable)
 
 - [x] **Management network wizard** (Management page, `pandora/mgmt.py`, `api/mgmt.py`, `web/js/views/mgmt.js`): after pre-config, choose L3 backbone(s) (one domain = VLAN + subnet each), members under them (suggested from CDP), review, apply. Proven on the medium IOL lab: d1/d2 backbones, 10 members incl. 2 routers via dot1Q subinterfaces, 20 trunk ports, all 12 reachable over SSH on their new addresses from one PC NIC (`clab_check.py lab/medium.clab.yml`, 13/13)
   - design: ops VLAN 99 stays (PC + every device already there, make-before-break); backbone = `ip routing` + SVI gateway + static routes to other domains via their ops IP; switch member = SVI + `ip default-gateway` (or static routes if it routes); router member = subinterface + routes to mgmt subnets only (no default route); trunks = shortest point-to-point CDP path, ops VLAN on backbone-to-backbone paths
