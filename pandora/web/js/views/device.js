@@ -19,24 +19,35 @@ const bytes = (v) => {
 export async function mount(root, params) {
   const id = Number(params.id);
   const tab = TABS.some(([k]) => k === params.tab) ? params.tab : "overview";
-  const st = { id, tab, det: null, backups: [], picked: [], text: "", comp: null, pushes: [], events: [], out: "", term: null };
+  // embed: inside a topology window (Packet Tracer style): a sidebar instead of tabs, switched in place
+  const st = { id, tab, det: null, backups: [], picked: [], text: "", comp: null, pushes: [], events: [], out: "", term: null,
+    root, embed: !!params.embed, port: null };
 
   const draw = () => render(root, view(st));
   const loadDet = async () => { st.det = await api.get(`/api/devices/${id}`); };
   const loadTab = async () => {
-    if (tab === "config") {
+    if (st.tab === "config") {
       [st.backups, st.comp] = await Promise.all([api.get(`/api/devices/${id}/backups`), api.get(`/api/devices/${id}/compliance`)]);
       await showPicked(st);
     }
-    if (tab === "push" || tab === "history") st.pushes = await api.get(`/api/devices/${id}/configs`);
-    if (tab === "history") st.events = await api.get("/api/events", { device_id: id, limit: 500 });
+    if (st.tab === "push" || st.tab === "history") st.pushes = await api.get(`/api/devices/${id}/configs`);
+    if (st.tab === "history") st.events = await api.get("/api/events", { device_id: id, limit: 500 });
   };
   try { await loadDet(); } catch (e) { render(root, html`<div class="panel empty">${e.message}. <a href="#/devices">Back to devices</a></div>`); return; }
   await loadTab();
   draw();
-  if (tab === "terminal") openTerminal(st);
+  if (st.tab === "terminal") openTerminal(st);
 
   root.onclick = async (e) => {
+    const side = st.embed && (e.target.closest("[data-tab]") || e.target.closest("[data-fp-port]"));
+    if (side) {
+      closeTerminal(st);
+      st.tab = side.dataset.tab || "port";
+      st.port = side.dataset.portName || side.dataset.fpPort || null;
+      await loadTab(); draw();
+      if (st.tab === "terminal") openTerminal(st);
+      return;
+    }
     const b = e.target.closest("[data-act]");
     if (!b) return;
     const act = b.dataset.act;
@@ -87,18 +98,24 @@ export async function mount(root, params) {
         st.bb = null; await loadDet(); draw();
       }
     }
+    if (act === "desc") await saveDesc(st, async () => { await loadDet(); draw(); });
     if (act === "dry" || act === "send") await push(st, act === "dry", draw);
     if (act === "connect") openTerminal(st);
     if (act === "break") { st.term?.send({ break: true }); st.term?.xterm.focus(); }
     if (act === "ctrlc") { st.term?.send({ data: "\x03" }); st.term?.xterm.focus(); }
     if (act === "full") {
-      const p = document.getElementById("term-panel");
+      const p = root.querySelector("#term-panel");
       if (document.fullscreenElement) document.exitFullscreen(); else p?.requestFullscreen?.();
       setTimeout(() => st.term?.xterm.focus(), 200);
     }
     if (["backup", "check", "fix", "ack"].includes(act)) { await loadDet(); await loadTab(); draw(); }
   };
   root.onchange = async (e) => {
+    if (e.target.dataset.toggle) { // the port pane's on/off switch: ask, send, then show what the box says now
+      await portDialog(st, e.target.dataset.toggle, e.target.checked, async () => {});
+      await loadDet(); draw();
+      return;
+    }
     if (e.target.dataset.pick) {
       const v = Number(e.target.dataset.pick);
       st.picked = e.target.checked ? [...st.picked, v].slice(-2) : st.picked.filter((x) => x !== v);
@@ -107,16 +124,84 @@ export async function mount(root, params) {
     }
   };
   let t;
-  // Live refresh redraws the page, which would wipe an open terminal: leave the Terminal tab alone.
+  // Live refresh redraws the page, which would wipe an open terminal or what is being typed: leave those alone.
   const later = () => {
-    if (tab === "terminal") return;
+    if (st.tab === "terminal" || (root.contains(document.activeElement) && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName))) return;
     clearTimeout(t);
-    t = setTimeout(async () => { await loadDet(); if (tab === "config") await loadTab(); draw(); }, 300);
+    t = setTimeout(async () => { await loadDet(); if (st.tab === "config") await loadTab(); draw(); }, 300);
   };
   const mine = (d) => d && (d.id === id || d.device_id === id);
   const offs = [on("device", (d) => mine(d) && later()), on("snmp", (d) => mine(d) && later()),
     on("problem", (d) => mine(d) && later()), on("backup", (d) => mine(d) && later()), on("compliance", (d) => mine(d) && later())];
   return () => { offs.forEach((f) => f()); clearTimeout(t); closeTerminal(st); };
+}
+
+// ---- the topology window: a sidebar by category, like a Packet Tracer device window --------------
+function windowView(st) {
+  const { device: d, interfaces } = st.det;
+  const ap = d.role === "access_point", wireless = WIRELESS.has(d.role);
+  const ports = wireless ? [] : interfaces.filter((i) => i.kind !== "other");
+  const groups = [
+    ["Management", [["overview", "Overview"], !wireless && ["physical", "Physical"]]],
+    ["Interfaces", ports.map((i) => ["port", i.name, i])],
+    ["Config", !ap && [["config", "Backups and compliance"], ["push", "Push config"]]],
+    ["CLI", !ap && [["terminal", "Terminal"]]],
+    ["Log", [["history", "History"]]],
+  ].map(([g, items]) => [g, (items || []).filter(Boolean)]).filter(([, items]) => items.length);
+  const item = ([k, label, i]) => {
+    const cur = st.tab === k && (k !== "port" || st.port === label);
+    return html`<button type="button" class="nw-item" data-tab="${k}" ${i ? html`data-port-name="${label}"` : ""} aria-current="${cur}">
+      ${i ? html`<span class="led ${i.admin === "down" ? "" : i.oper === "up" ? "green" : "red"}"></span>` : ""}${label}</button>`;
+  };
+  const panes = { overview, physical, port: portPane, config, push: pushTab, terminal, history };
+  return html`<div class="nw-layout">
+    <nav class="nw-side" aria-label="Device sections">${groups.map(([g, items]) => html`<div class="nw-group">${g}</div>${items.map(item)}`)}
+      ${!ports.length && !wireless ? html`<div class="nw-group">Interfaces</div><p class="muted nw-note">${d.state === "provisioned" ? "Shown after the first SNMP poll." : "Shown once it is configured and polled."}</p>` : ""}</nav>
+    <div class="nw-body">
+      <div class="nw-head">${stateBadge(d.status || d.state)} <span class="muted">${d.pid || "Model unknown"}${d.mgmt_ip || d.ip ? `, ${d.mgmt_ip || d.ip}` : ""}</span>
+        <span class="actions">${d.state === "needs_credentials" ? html`<button class="btn small primary" data-act="login">Enter login</button>` : ""}
+          ${ap ? "" : html`<button class="btn small" data-act="poll" ${d.ip ? "" : "disabled"}>Poll now</button>
+          <button class="btn small" data-act="backup" ${d.ip ? "" : "disabled"}>Back up now</button>`}</span></div>
+      ${(panes[st.tab] || overview)(st)}
+    </div></div>`;
+}
+
+function physical(st) {
+  const { device: d, interfaces, problems } = st.det;
+  return html`${faceplate(d, { interfaces, severity: problems[0]?.severity })}
+    <p class="muted" style="margin-top:10px">${interfaces.length ? "Click a port to open its settings." : "Ports become clickable after the first SNMP poll."}</p>`;
+}
+
+// One port, like Packet Tracer's interface page: port status on/off, description, what the last poll saw.
+function portPane(st) {
+  const i = st.det.interfaces.find((x) => x.name === st.port);
+  if (!i) return html`<p class="muted">${st.port} was not in the last poll.</p>`;
+  const ready = st.det.device.state === "provisioned";
+  const why = i.protected ? `In use by PandoraBox (${i.protected}): it stays on so PandoraBox can reach the box.` : "";
+  return html`<section class="panel"><h2>${i.name}${i.kind === "uplink" ? html` <span class="kind-tag">uplink</span>` : ""}</h2>
+    <dl class="facts" style="margin-top:8px">
+      <dt>Port status</dt><dd><label class="check"><input type="checkbox" data-toggle="${i.name}" ${i.admin === "down" ? "" : "checked"}
+        ${why || !ready ? "disabled" : ""}> On</label>${why ? html`<div class="sub">${why}</div>` : ""}</dd>
+      <dt>Link</dt><dd>${linkState(i)}</dd>
+      <dt>Speed</dt><dd>${speed(i.speed) || html`<span class="muted">unknown</span>`}</dd>
+      <dt>Traffic</dt><dd>in ${bps(i.in_bps)}, out ${bps(i.out_bps)}</dd>
+      <dt>Errors</dt><dd class="${i.errors ? "warn-text" : ""}">${i.errors ?? 0}</dd>
+      <dt><label for="nw-desc">Description</label></dt><dd><div style="display:flex;gap:8px">
+        <input id="nw-desc" value="${i.alias || ""}" maxlength="200" style="flex:1;min-width:0">
+        <button class="btn small" data-act="desc" ${ready ? "" : "disabled"}>Save</button></div></dd>
+    </dl>
+    <p class="muted hint">Changes go to the box over SSH and are saved. For other settings of this port, use Push config.</p></section>`;
+}
+
+async function saveDesc(st, done) {
+  const v = st.root.querySelector("#nw-desc").value.replace(/[\r\n]+/g, " ").trim();
+  const text = `interface ${st.port}\n ${v ? `description ${v}` : "no description"}`;
+  const r = await attempt(() => api.post(`/api/devices/${st.id}/config`, { text, dry_run: false, override: false }));
+  if (!r) return;
+  if (r.output == null) return toast(`Not sent: ${(r.blocked || []).join("; ") || "blocked"}`, "error");
+  toast("Description saved", "ok");
+  await attempt(() => api.post(`/api/snmp/poll/${st.id}`));
+  await done();
 }
 
 // ---- ports and health (SNMP) ---------------------------------------------------------------
@@ -191,6 +276,7 @@ async function showPicked(st) {
 }
 
 function view(st) {
+  if (st.embed) return windowView(st);
   const { device: d, interfaces, problems } = st.det;
   // an AP is never logged in to: its config lives on the controller, so only what PandoraBox saw and did
   const ap = d.role === "access_point";
@@ -455,8 +541,8 @@ async function ack(problemId) {
 }
 
 async function push(st, dry, draw) {
-  const text = document.getElementById("push-text").value;
-  const override = document.getElementById("push-override").checked;
+  const text = st.root.querySelector("#push-text").value;
+  const override = st.root.querySelector("#push-override").checked;
   if (!text.trim()) return toast("Type the configuration lines to send first.", "error");
   const r = await attempt(() => api.post(`/api/devices/${st.id}/config`, { text, dry_run: dry, override }));
   if (!r) return;
@@ -464,7 +550,7 @@ async function push(st, dry, draw) {
   else st.out = r.diff ?? r.output ?? "";
   if (!dry && r.output != null) { toast("Pushed and saved", "ok"); st.pushes = await api.get(`/api/devices/${st.id}/configs`); }
   draw();
-  document.getElementById("push-text").value = text;
+  st.root.querySelector("#push-text").value = text;
 }
 
 export function closeTerminal(st) {
@@ -476,7 +562,7 @@ export function closeTerminal(st) {
 }
 
 function openTerminal(st) {
-  const el = document.getElementById("term");
+  const el = st.root.querySelector("#term");
   if (!el || !window.Terminal) return;
   closeTerminal(st);
   el.textContent = "";

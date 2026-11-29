@@ -48,7 +48,7 @@ function cell(p, k, resByName, resByNum, sfp) {
   const state = shut ? "shut down" : p.oper || "";
   const led = html`<span class="led ${up ? "green" : ""}"></span>`;
   const jack = html`<span class="jack"></span>`;
-  return html`<span class="port ${sfp ? "sfp" : ""} ${res ? "reserved" : ""} ${shut ? "shut" : ""}"
+  return html`<span class="port ${sfp ? "sfp" : ""} ${res ? "reserved" : ""} ${shut ? "shut" : ""}" ${p.name ? html`data-fp-port="${p.name}"` : ""}
       title="${p.name || `Port ${p.label}`}${state ? `: ${state}` : ""}${p.alias ? ` (${p.alias})` : ""}${res ? ", PandoraBox management port" : ""}">
     ${top ? html`${led}${jack}` : html`${jack}${led}`}
     ${res ? html`<span class="tag ${top ? "" : "below"}">MGMT</span>` : ""}

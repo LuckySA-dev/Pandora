@@ -343,6 +343,35 @@ pre.diff .hunk { color: var(--cable); display: block; }
 .canvas-panel .hint { font-size: 13px; margin-top: 10px; }
 .canvas-panel .xy { display: flex; gap: 8px; margin: 10px 0; font-size: 13px; color: var(--ink-2); }
 .canvas-panel .xy input { width: 84px; margin-left: 4px; }
+
+/* ---- device window on the topology (Packet Tracer style: sidebar by category) -------------------- */
+.node-win { position: fixed; width: min(880px, calc(100vw - 32px)); height: min(600px, calc(100vh - 120px));
+  min-width: 420px; min-height: 300px; resize: both; overflow: hidden; display: flex; flex-direction: column;
+  background: var(--steel); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 24px 48px -20px rgba(0,0,0,.55); }
+.nw-bar { display: flex; align-items: center; gap: 12px; padding: 6px 8px 6px 14px; background: var(--metal); color: #e3e9ee;
+  cursor: move; user-select: none; touch-action: none; }
+.nw-bar b { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nw-bar a { color: #cfd7de; font-size: 13px; }
+.nw-close { border: 0; background: none; color: #cfd7de; font-size: 20px; line-height: 1; width: 30px; height: 30px; border-radius: 6px; cursor: pointer; }
+.nw-close:hover { background: #3d4650; color: #fff; }
+.nw-main { flex: 1; min-height: 0; }
+.nw-layout { display: grid; grid-template-columns: 190px minmax(0, 1fr); height: 100%; }
+.nw-side { overflow: auto; border-right: 1px solid var(--line); background: var(--panel); padding: 6px 0 12px; }
+.nw-group { font-size: 12px; font-weight: 600; color: var(--ink-2); padding: 12px 14px 4px; }
+.nw-item { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; border: 0; background: none; color: var(--ink);
+  padding: 6px 14px 6px 22px; font: 14px var(--font); cursor: pointer; }
+.nw-item:hover { background: var(--well); }
+.nw-item[aria-current="true"] { background: color-mix(in srgb, var(--cable) 16%, transparent); box-shadow: inset 3px 0 0 var(--cable); font-weight: 600; }
+.nw-item:focus-visible { outline: 2px solid var(--cable); outline-offset: -2px; }
+.nw-note { font-size: 13px; padding: 0 14px 0 22px; }
+.nw-body { overflow: auto; padding: 14px 16px; }
+.nw-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+.nw-head .actions { margin-left: auto; display: flex; gap: 6px; }
+.nw-body .cols-dash, .nw-body .split { grid-template-columns: 1fr; }
+.nw-body .faceplate .port[data-fp-port] { cursor: pointer; }
+.nw-body .term { height: 340px; }
+@media (max-width: 600px) { .node-win { min-width: 0; left: 8px !important; width: calc(100vw - 16px); } .nw-layout { grid-template-columns: 1fr; }
+  .nw-side { max-height: 160px; border-right: 0; border-bottom: 1px solid var(--line); } }
 .canvas-panel .legend .sw { display: inline-block; width: 10px; height: 10px; border-radius: 3px; }
 .canvas-panel .align { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 @media (max-width: 700px) { .canvas-panel { width: 180px; } .canvas-wrap { height: calc(100vh - 230px); } }

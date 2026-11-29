@@ -1,7 +1,7 @@
 // Topology as a Figma-style canvas: dot grid, device cards that stay exactly where you put them
 // (no physics), pan/zoom like a design tool, marquee select, align, snap, properties panel.
 //   V select, H or hold Space: hand, Ctrl/Cmd+scroll or +/-: zoom, scroll: pan, Shift+1: fit, Shift+0: 100%,
-//   arrows: nudge (Shift = 10 px), Ctrl+A: select all, Esc: clear, double-click a card: open the device.
+//   arrows: nudge (Shift = 10 px), Ctrl+A: select all, Esc: clear, double-click a card: open its device window.
 import { api } from "../api.js";
 import { on } from "../live.js";
 import { $, attempt, html, render, toast } from "../ui.js";
@@ -108,7 +108,8 @@ export async function mount(root) {
         ${n.severity ? html`<p><span class="sev-pill sev-${n.severity}">${n.severity} problem</span></p>` : dev ? html`<p class="muted">No open problems</p>` : ""}
         <div class="xy"><label>X <input type="number" step="${GRID}" data-xy="x" value="${Math.round(n.x)}"></label>
           <label>Y <input type="number" step="${GRID}" data-xy="y" value="${Math.round(n.y)}"></label></div>
-        ${dev ? html`<a class="btn primary" href="#/devices/${n.id}">Open device</a>` : ""}
+        ${dev ? html`<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn primary" data-win="${n.id}">Open window</button>
+          <a class="btn" href="#/devices/${n.id}">Full page</a></div>` : ""}
         <p class="muted hint">${linksOf(n.id).length} link${linksOf(n.id).length === 1 ? "" : "s"}</p>`);
     } else if (sel.length > 1) {
       render(panel, html`<h3>${sel.length} selected</h3>
@@ -166,6 +167,11 @@ export async function mount(root) {
       s.drag = { pan: true, px: e.clientX, py: e.clientY, vx: s.view.x, vy: s.view.y };
     } else if (g) {
       const id = g.dataset.id;
+      // a double click, timed here: the pointer capture below sends dblclick to the svg, not the card, and a
+      // pointerdown's `detail` is 0 in Chromium
+      const dbl = s.lastDown?.id === id && e.timeStamp - s.lastDown.t < 400;
+      s.lastDown = dbl ? null : { id, t: e.timeStamp };
+      if (dbl && /^\d+$/.test(id)) { openWin(id); return; }
       if (e.shiftKey) { s.sel.has(id) ? s.sel.delete(id) : s.sel.add(id); } else if (!s.sel.has(id)) { s.sel = new Set([id]); }
       const w = toWorld(e.clientX, e.clientY);
       s.drag = { move: true, wx: w.x, wy: w.y, start: new Map([...s.sel].map((i) => [i, { x: s.nodes.get(i).x, y: s.nodes.get(i).y }])), moved: false };
@@ -201,10 +207,6 @@ export async function mount(root) {
   const end = () => { if (s.drag?.moved || s.drag?.pan) persist(); s.drag = null; draw(); };
   svg.addEventListener("pointerup", end);
   svg.addEventListener("pointercancel", end);
-  svg.addEventListener("dblclick", (e) => {
-    const id = e.target.closest(".node")?.dataset.id;
-    if (id && /^\d+$/.test(id)) location.hash = `#/devices/${id}`;
-  });
   svg.addEventListener("wheel", (e) => {
     e.preventDefault();
     if (e.ctrlKey || e.metaKey) zoomAt(s.view.k * Math.exp(-e.deltaY * 0.0025), e.clientX, e.clientY);
@@ -214,7 +216,8 @@ export async function mount(root) {
   // ---- keyboard ------------------------------------------------------------------------------------------
   const typing = () => /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName);
   const onKey = (e) => {
-    if (typing()) return;
+    // the window keeps the keys while it was clicked last (its buttons re-render, so focus falls to <body>)
+    if (typing() || s.inWin) return;
     if (e.code === "Space" && !s.space && e.type === "keydown") { s.space = true; draw(); e.preventDefault(); return; }
     if (e.type !== "keydown") return;
     const k = e.key;
@@ -236,8 +239,54 @@ export async function mount(root) {
     draw();
   };
   const onKeyUp = (e) => { if (e.code === "Space") { s.space = false; draw(); } };
+  const onDown = (e) => { s.inWin = !!e.target.closest?.(".node-win"); };
+  document.addEventListener("pointerdown", onDown, true);
   document.addEventListener("keydown", onKey);
   document.addEventListener("keyup", onKeyUp);
+
+  // ---- device windows (like Packet Tracer): one per device, draggable, resizable, several at once ----------
+  const wins = new Map();
+  let z = 30;
+  const front = (el) => { el.style.zIndex = String(++z); };
+  async function openWin(id) {
+    if (wins.has(id)) { front(wins.get(id).el); return; }
+    const el = document.createElement("section");
+    el.className = "node-win";
+    el.setAttribute("role", "dialog");
+    el.setAttribute("aria-label", `${s.nodes.get(id)?.label || "Device"} window`);
+    const off = (wins.size % 6) * 28;
+    Object.assign(el.style, { left: `${Math.max(16, innerWidth / 2 - 440 + off)}px`, top: `${90 + off}px` });
+    render(el, html`<header class="nw-bar"><b>${s.nodes.get(id)?.label || `Device ${id}`}</b>
+      <a href="#/devices/${id}">Full page</a><button type="button" class="nw-close" aria-label="Close window" title="Close">×</button></header>
+      <div class="nw-main"></div>`);
+    root.appendChild(el);
+    front(el);
+    const w = { el, stop: null };
+    wins.set(id, w);
+    el.addEventListener("pointerdown", () => front(el));
+    $(".nw-close", el).onclick = () => closeWin(id);
+    const bar = $(".nw-bar", el);
+    bar.addEventListener("pointerdown", (e) => {
+      if (e.target.closest("a,button")) return;
+      const x0 = e.clientX - el.offsetLeft, y0 = e.clientY - el.offsetTop;
+      bar.setPointerCapture(e.pointerId);
+      bar.onpointermove = (m) => {
+        el.style.left = `${Math.min(innerWidth - 80, Math.max(0, m.clientX - x0))}px`;
+        el.style.top = `${Math.min(innerHeight - 40, Math.max(0, m.clientY - y0))}px`;
+      };
+      bar.onpointerup = () => { bar.onpointermove = null; };
+    });
+    const { mount: mountDevice } = await import("./device.js");
+    w.stop = await mountDevice($(".nw-main", el), { id, embed: true });
+    if (!wins.has(id)) w.stop?.(); // closed while it loaded
+  }
+  function closeWin(id) {
+    const w = wins.get(id);
+    if (!w) return;
+    wins.delete(id);
+    w.stop?.();
+    w.el.remove();
+  }
 
   // ---- toolbar + panel ------------------------------------------------------------------------------------
   root.addEventListener("click", async (e) => {
@@ -255,6 +304,8 @@ export async function mount(root) {
       s.nodes.forEach((n, id) => Object.assign(n, auto.get(id)));
       persist(); fit(); toast("Arranged by links. Drag cards to fine-tune.");
     }
+    const w = e.target.closest("[data-win]")?.dataset.win;
+    if (w) openWin(w);
     const a = e.target.closest("[data-align]")?.dataset.align;
     if (a) { align(s, a); persist(); draw(); }
   });
@@ -269,7 +320,7 @@ export async function mount(root) {
   await fetchGraph(false);
   if (!load().ui?.view) fit();
   const off = on("problem", () => fetchGraph(false)); // recolour, never move
-  return () => { off(); document.removeEventListener("keydown", onKey); document.removeEventListener("keyup", onKeyUp); cancelAnimationFrame(s.raf); };
+  return () => { [...wins.keys()].forEach(closeWin); off(); document.removeEventListener("pointerdown", onDown, true); document.removeEventListener("keydown", onKey); document.removeEventListener("keyup", onKeyUp); cancelAnimationFrame(s.raf); };
 }
 
 // ---- pieces ---------------------------------------------------------------------------------------------
