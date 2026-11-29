@@ -181,9 +181,10 @@ def main():
     @check("drift on a real switch -> fix plan -> pushed -> compliant again")
     def _():
         i = ids[switch]
-        ctx.ssh_config(ctx.db.device(i), [f"interface {lab['mgmt_port'][switch]}", " shutdown"])
+        # not `shutdown`: the box is managed through this very port since the merge moved it to its mgmt address
+        ctx.ssh_config(ctx.db.device(i), [f"interface {lab['mgmt_port'][switch]}", " description someone-else"])
         res = compliance.run(ctx, i)
-        assert not res["compliant"] and " no shutdown" in res["remediation"], res
+        assert not res["compliant"] and " description PANDORA-MGMT reserved" in res["remediation"], res
         fix = compliance.remediate(ctx, i)
         assert fix["result"]["compliant"], fix["result"]
         return f"{switch}: plan {len(res['remediation'])} lines"

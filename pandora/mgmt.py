@@ -356,7 +356,8 @@ def retire(ctx) -> list[dict]:
     member must reach its own gateway over the domain VLAN, or it keeps the old address."""
     def one(m):
         i, r = m["device_id"], {"id": m["device_id"], "hostname": m["hostname"]}
-        if m["now"] != m["ip"] or not access.ssh_open(m["ip"]):
+        # a busy IOS sends its SSH greeting late right after the design (lab: 2 of 10 missed one 2 s try): be patient
+        if m["now"] != m["ip"] or not any(access.ssh_open(m["ip"], timeout=5) for _ in range(3)):
             return {**r, "retired": False, "error": f"not reached on {m['ip']} yet: kept its old address"}
         try:
             out = ctx.ssh_command(ctx.db.device(i), f"ping {m['gateway']} repeat 3 timeout 1")
