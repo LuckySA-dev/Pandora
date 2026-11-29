@@ -8,7 +8,7 @@ import json
 import re
 import time
 
-from . import alerts, backup
+from . import aireos, alerts, backup
 from .alloc import expand_range, normalize_if
 from .db import mask_secrets
 
@@ -226,6 +226,8 @@ def run(ctx, device_id, refresh=True) -> dict:
     intended, _, a = ctx.render(device_id)
     # backups are stored masked: mask the intended config the same way so secrets compare equal
     running = b["text"]
+    if ctx.db.device(device_id)["os_type"] == "aireos":
+        return _store(ctx, device_id, aireos.compare(mask_secrets(intended), running), b)
     if re.search(r"^vlan \d+$", intended, re.M) and not re.search(r"^vlan \d+$", running, re.M):
         running += _vtp_vlans(ctx, ctx.db.device(device_id))
     design = ctx.db.q("SELECT lines FROM mgmt_config WHERE device_id=?", device_id)
@@ -233,6 +235,10 @@ def run(ctx, device_id, refresh=True) -> dict:
     if re.search(r"^vlan \d+$", design, re.M) and not re.search(r"^vlan \d+$", running, re.M):
         running += _vtp_vlans(ctx, ctx.db.device(device_id))  # the design's VLANs live in vlan.dat too
     res = compare(mask_secrets(intended), running, a["reserved_ports"], ctx.cfg["mgmt_vlan"], design)
+    return _store(ctx, device_id, res, b)
+
+
+def _store(ctx, device_id, res, b) -> dict:
     res.update(ts=time.time(), backup_id=b["id"])
     ctx.db.x("INSERT OR REPLACE INTO compliance (device_id, ts, result) VALUES (?,?,?)",
              device_id, res["ts"], json.dumps(res))

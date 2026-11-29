@@ -3,7 +3,7 @@ import { api } from "../api.js";
 import { faceplate } from "../faceplate.js";
 import { on } from "../live.js";
 import {
-  ago, attempt, confirmDialog, deviceName, dialog, html, PATH_LABEL, reachTag, render, ROLE_LABEL, stateBadge, toast, when,
+  ago, attempt, confirmDialog, deviceName, dialog, html, PATH_LABEL, reachTag, render, ROLE_LABEL, stateBadge, toast, when, WIRELESS,
 } from "../ui.js";
 
 const TABS = [["overview", "Overview"], ["config", "Config"], ["push", "Push config"], ["terminal", "Terminal"], ["history", "History"]];
@@ -80,6 +80,7 @@ export async function mount(root, params) {
     if (act === "port") await portDialog(st, b.dataset.port, b.dataset.up === "1", async () => { await loadDet(); draw(); });
     if (act === "bb-add") await backboneDialog(st, async () => { await loadDet(); await backboneScan(st, draw); });
     if (act === "bb-scan") await backboneScan(st, draw);
+    if (act === "aps-scan" && await attempt(() => api.post(`/api/devices/${id}/aps/scan`), "AP list read from the controller")) { await loadDet(); draw(); }
     if (act === "bb-stop" && await confirmDialog("Stop being a provisioning backbone?", html`<p>Its provisioning ports go back to
         factory defaults (<code>default interface</code>): boxes plugged in there lose the provisioning network.</p>`, "Stop", "danger")) {
       if (await attempt(() => api.post(`/api/devices/${id}/backbone/stop`, { confirm: true }), "Provisioning ports back to defaults")) {
@@ -191,22 +192,26 @@ async function showPicked(st) {
 
 function view(st) {
   const { device: d, interfaces, problems } = st.det;
+  // an AP is never logged in to: its config lives on the controller, so only what PandoraBox saw and did
+  const ap = d.role === "access_point";
+  const tabs = ap ? TABS.filter(([k]) => k === "overview" || k === "history") : TABS;
+  if (!tabs.some(([k]) => k === st.tab)) st.tab = "overview";
   return html`
   <p style="margin:0 0 6px"><a href="#/devices">Devices</a></p>
   <div class="page-head">
     <div><h1>${deviceName(d)}</h1>
-      <p class="lede">${stateBadge(d.status || d.state)} ${d.pid || "Model unknown"}${d.serial ? `, serial ${d.serial}` : ""}${d.version ? `, ${d.os_type === "iosxe" ? "IOS-XE" : "IOS"} ${d.version}` : ""}</p></div>
+      <p class="lede">${stateBadge(d.status || d.state)} ${d.pid || "Model unknown"}${d.serial ? `, serial ${d.serial}` : ""}${d.version ? `, ${{ iosxe: "IOS-XE", aireos: "AireOS" }[d.os_type] || "IOS"} ${d.version}` : ""}</p></div>
     <div class="actions">
       ${d.state === "needs_credentials" ? html`<button class="btn primary" data-act="login">Enter login</button>` : ""}
-      <button class="btn" data-act="poll" ${d.ip ? "" : "disabled"}>Poll now</button>
+      ${ap ? "" : html`<button class="btn" data-act="poll" ${d.ip ? "" : "disabled"}>Poll now</button>
       <button class="btn" data-act="backup" ${d.ip ? "" : "disabled"}>Back up now</button>
-      <button class="btn" data-act="check" ${d.ip ? "" : "disabled"}>Check compliance</button>
+      <button class="btn" data-act="check" ${d.ip ? "" : "disabled"}>Check compliance</button>`}
       <button class="btn" data-act="reset" title="After write erase + reload: onboard it again">Reset</button>
       <button class="btn" data-act="remove" title="Delete it from the inventory">Remove</button>
     </div>
   </div>
-  ${faceplate(d, { interfaces, severity: problems[0]?.severity })}
-  <nav class="tabs" role="tablist">${TABS.map(([k, label]) => html`<a role="tab" href="#/devices/${d.id}/${k}" aria-selected="${st.tab === k}">${label}${k === "config" && st.det.compliance && !st.det.compliance.compliant ? " (drift)" : ""}</a>`)}</nav>
+  ${WIRELESS.has(d.role) ? "" : faceplate(d, { interfaces, severity: problems[0]?.severity })}
+  <nav class="tabs" role="tablist">${tabs.map(([k, label]) => html`<a role="tab" href="#/devices/${d.id}/${k}" aria-selected="${st.tab === k}">${label}${k === "config" && st.det.compliance && !st.det.compliance.compliant ? " (drift)" : ""}</a>`)}</nav>
   ${{ overview, config, push: pushTab, terminal, history }[st.tab](st)}`;
 }
 
@@ -234,7 +239,8 @@ function overview(st) {
             <td>${i.kind === "other" ? "" : i.protected ? html`<span class="sub" title="${i.protected}">in use by PandoraBox</span>`
               : html`<button class="btn small" data-act="port" data-port="${i.name}" data-up="${i.admin === "down" ? "1" : ""}">${i.admin === "down" ? "Enable" : "Shut"}</button>`}</td></tr>`)}
           </tbody></table></div>`
-          : html`<p class="muted">Ports appear after the first SNMP poll of a pre-configured device.</p>`}
+          : html`<p class="muted">${d.role === "access_point" ? "An access point is followed through its controller, not polled itself."
+            : "Ports appear after the first SNMP poll of a pre-configured device."}</p>`}
       </section>
     </div>
     <div class="grid"><section class="panel"><h2>Details</h2>
@@ -254,9 +260,36 @@ function overview(st) {
         <dt>Note</dt><dd>${d.note || ""}</dd>
       </dl>
     </section>
-    ${access(st)}${backbonePanel(st)}</div>
+    ${WIRELESS.has(d.role) ? "" : access(st)}${backbonePanel(st)}${apPanel(st)}</div>
   </div>
-  ${st.bb?.active ? backboneTable(st) : ""}`;
+  ${st.bb?.active ? backboneTable(st) : ""}${apTable(st)}`;
+}
+
+// ---- wireless (aireos.py): a controller lists the APs that joined it; an AP says which controller holds it ----
+function apPanel(st) {
+  const w = st.det.wireless;
+  if (!w || st.det.device.role !== "access_point") return "";
+  return html`<section class="panel"><h2>Controller</h2>
+    ${w.wlc ? html`<dl class="facts" style="margin-top:8px">
+        <dt>Joined</dt><dd><a href="#/devices/${w.wlc.id}">${w.wlc.hostname || `#${w.wlc.id}`}</a></dd>
+        <dt>Name there</dt><dd>${w.ap_name || ""}</dd><dt>Address</dt><dd>${w.ap_ip || ""}</dd></dl>`
+      : html`<p class="muted">Not seen on a controller yet. Once it is selected, PandoraBox's DHCP sends it to the
+        controller (option 43); the controller's AP list then shows it here within 30 seconds.</p>`}
+  </section>`;
+}
+
+function apTable(st) {
+  const w = st.det.wireless;
+  if (!w || st.det.device.role !== "wireless_controller") return "";
+  return html`<section class="panel" style="margin-top:16px"><div class="panel-head"><h2>Access points</h2>
+      <span class="more"><button class="btn small" data-act="aps-scan" ${st.det.device.state === "provisioned" ? "" : "disabled"}>Read AP list now</button></span></div>
+    ${w.aps.length ? html`<div class="scroll-x"><table class="table"><thead><tr><th>AP</th><th>Model</th><th>Address</th><th>MAC</th><th>State</th></tr></thead><tbody>
+      ${w.aps.map((a) => html`<tr><td><a href="#/devices/${a.id}">${a.hostname || a.ap_name || a.mac}</a></td><td class="sub">${a.pid || ""}</td>
+        <td>${a.ip || ""}</td><td class="sub">${a.mac}</td><td>${stateBadge(a.state === "provisioned" ? (a.reach === "offline" ? "offline" : "ready") : a.state)}</td></tr>`)}
+      </tbody></table></div>`
+      : html`<p class="muted">No AP has joined this controller yet. Plug an AP into the provisioning network, select it in Devices
+        (Onboard selected) and it is sent here, named and given its address.</p>`}
+  </section>`;
 }
 
 // ---- provisioning backbone (backbone.py) --------------------------------------------------------

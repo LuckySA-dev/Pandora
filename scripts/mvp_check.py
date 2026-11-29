@@ -349,6 +349,156 @@ class Session:
 
 
 # =====================================================================================
+# Fake AireOS wireless controller (3504): in-band User:/Password: login, `config` commands, setup wizard
+# =====================================================================================
+WLC_WIZARD = [  # (question, key the answer is stored under)
+    ("Would you like to terminate autoinstall? [yes]:", None), ("System Name [Cisco_b1:12:34] (31 characters max):", "name"),
+    ("Enter Administrative User Name (24 characters max):", "user"),
+    ("Enter Administrative Password (3 to 24 characters):", "pw"), ("Re-enter Administrative Password                 :", None),
+    ("Enable Link Aggregation (LAG) [yes][NO]:", None), ("Management Interface IP Address:", "ip"),
+    ("Management Interface Netmask:", None), ("Management Interface Default Router:", None),
+    ("Management Interface VLAN Identifier (0 = untagged):", None), ("Management Interface Port Num [1 to 4]:", None),
+    ("Management Interface DHCP Server IP Address:", None), ("Virtual Gateway IP Address:", None),
+    ("Mobility/RF Group Name:", None), ("Network Name (SSID):", None),
+    ("Enter Country Code list (enter 'help' for a list of countries) [US]:", None),
+    ("Configuration correct? If yes, system will save it and reset. [yes][NO]:", None),
+]
+
+
+class FakeWLC:
+    def __init__(self, serial, factory=False, user=None, password=None):
+        self.serial, self.factory, self.pid = serial, factory, "AIR-CT3504-K9"
+        self.sysname = "Cisco_b1:12:34" if factory else "wlc-old"
+        self.users = {user: password} if user else {}
+        self.running = [] if factory else [f"config sysname {self.sysname}", "config network telnet enable"]
+        self.aps: list[dict] = []
+        self.saved, self.answers, self.lock = False, {}, threading.RLock()
+
+    def session(self, on_console):
+        return WlcSession(self, on_console)
+
+    def ssh_ok(self):
+        return not self.factory
+
+    def telnet_ok(self):
+        return False
+
+    def _set(self, prefix, line):
+        self.running = [ln for ln in self.running if not ln.startswith(prefix)] + [line]
+        return ""
+
+    def config(self, t):
+        w = t.split()
+        if t.startswith("config sysname ") and len(w) == 3:
+            self.sysname = w[2]
+            return self._set("config sysname ", t)
+        if t.startswith("config interface address management ") and len(w) == 7:
+            return self._set("config interface address management ", t)
+        if t.startswith("config mgmtuser add ") and len(w) >= 6:
+            if w[3] in self.users:
+                return "User already exists"
+            self.users[w[3]] = w[4]
+            return self._set(f"config mgmtuser add {w[3]} ", f"config mgmtuser add {w[3]} **** {w[5]}")
+        if t.startswith("config mgmtuser password ") and len(w) == 5:
+            self.users[w[3]] = w[4]
+            return ""
+        if t.startswith("config snmp v3user create ") and len(w) >= 8:
+            if any(ln.startswith(f"config snmp v3user create {w[4]} ") for ln in self.running):
+                return "SNMP v3 user already exists"
+            return self._set(f"config snmp v3user create {w[4]} ", " ".join(w[:8]) + " **** ****")
+        if t.startswith(("config snmp v3user delete ", "config snmp community delete ")):
+            return "SNMP user does not exist"
+        if t.startswith("config network ") and len(w) == 4:
+            return self._set(f"config network {w[2]} ", t)
+        if t.startswith("config ap name ") and len(w) == 5:
+            ap = next((a for a in self.aps if a["name"] == w[4]), None)
+            if not ap:
+                return f"AP {w[4]} does not exist"
+            ap["name"] = w[3]
+            return ""
+        if t.startswith("config ap static-ip enable ") and len(w) == 8:
+            ap = next((a for a in self.aps if a["name"] == w[4]), None)
+            if not ap:
+                return f"AP {w[4]} does not exist"
+            ap["ip"] = w[5]
+            return ""
+        if t.startswith("config paging "):
+            return ""
+        return "Incorrect usage. Use the '?' or <TAB> key to list commands."
+
+    def exec_cmd(self, t):
+        if t == "show sysinfo":
+            return ("Manufacturer's Name.............................. Cisco Systems Inc.\r\nProduct Name"
+                    "..................................... Cisco Controller\r\nProduct Version.................................."
+                    f" 8.10.185.0\r\nSystem Name...................................... {self.sysname}")
+        if t == "show inventory":
+            return f'NAME: "Chassis"    , DESCR: "Cisco 3504 Wireless Controller"\r\nPID: {self.pid}, VID: V01, SN: {self.serial}'
+        if t == "show run-config commands":
+            return "\r\n".join(self.running)
+        if t == "show ap summary":
+            rows = [f"{a['name']:<20}{'2':<7}{a['model']:<22}{a['mac']:<19}{'default location':<18}{'TH':<12}{a['ip']:<17}0"
+                    for a in self.aps]
+            return (f"Number of APs.................................... {len(self.aps)}\r\n\r\nAP Name             Slots  "
+                    "AP Model              Ethernet MAC       Location          Country     IP Address       Clients\r\n"
+                    "------------------  -----  --------------------  -----------------  ----------------  ----------  "
+                    "---------------  --------\r\n" + "\r\n".join(rows))
+        if t.startswith("config "):
+            return self.config(t)
+        return "" if t in ("", "logout") else "Incorrect usage. Use the '?' or <TAB> key to list commands."
+
+
+class WlcSession:
+    def __init__(self, dev, on_console):
+        self.dev = dev
+        self.mode = "wizard" if (on_console and dev.factory) else "user"
+        self.step, self.pending = 0, None
+
+    def prompt(self):
+        return f"({self.dev.sysname}) >"
+
+    def banner(self):
+        if self.mode == "wizard":
+            return "\r\nWelcome to the Cisco Wizard Configuration Tool\r\n" + WLC_WIZARD[0][0]
+        return "\r\n(Cisco Controller)\r\nUser: "
+
+    def line(self, t):
+        d, t = self.dev, t.strip()
+        with d.lock:
+            if self.mode == "wizard":
+                key = WLC_WIZARD[self.step][1]
+                if key:
+                    d.answers[key] = t
+                self.step += 1
+                if self.step < len(WLC_WIZARD):
+                    return "\r\n" + WLC_WIZARD[self.step][0]
+                # answered: it saves, resets and comes back configured, answering SSH on its management address
+                d.sysname, d.factory = d.answers["name"], False
+                d.users[d.answers["user"]] = d.answers["pw"]
+                d.running = [f"config sysname {d.sysname}", "config network telnet enable"]
+                REGISTRY[d.answers["ip"]] = d
+                self.mode = "user"
+                return "\r\nConfiguration saved!\r\nResetting system with new configuration...\r\n"
+            if self.mode == "user":
+                self.user, self.mode = t, "pass"
+                return "\r\nPassword:"
+            if self.mode == "pass":
+                if d.users.get(self.user) == t:
+                    self.mode = "cli"
+                    return "\r\n" + self.prompt()
+                self.mode = "user"
+                return "\r\nUser: "
+            if self.pending == "save":
+                self.pending = None
+                d.saved = d.saved or t.lower().startswith("y")
+                return "\r\n\r\nConfiguration Saved!\r\n" + self.prompt()
+            if t == "save config":
+                self.pending = "save"
+                return "\r\n\r\nAre you sure you want to save? (y/n) "
+            out = d.exec_cmd(t)
+            return "\r\n" + (out + "\r\n" if out else "") + self.prompt()
+
+
+# =====================================================================================
 # Fake transports: SSH server per IP, COM port
 # =====================================================================================
 HOSTKEY = paramiko.RSAKey.generate(2048)
@@ -385,7 +535,7 @@ def _serve_conn(conn, ip):
         chan = t.accept(20)
         if chan is None:
             return
-        s, buf, last = Session(dev, console=False), "", ""
+        s, buf, last = dev.session(False) if hasattr(dev, "session") else Session(dev, console=False), "", ""
         chan.send(s.banner())
         while True:
             data = chan.recv(1024)
@@ -488,6 +638,9 @@ class FakeSerial:
     def __init__(self, port, baud=9600, timeout=0.2):
         self.dev = CONSOLES[port]
         self.s, self.out, self.buf, self.timeout = Session(self.dev, console=True), "", "", timeout
+        if hasattr(self.dev, "session"):  # a controller prints its wizard question unasked
+            self.s = self.dev.session(True)
+            self.out = self.s.banner() if self.s.mode == "wizard" else ""
 
     def write(self, b):
         for ch in b.decode("latin-1"):
@@ -1027,6 +1180,75 @@ def main():
         r = c.post(f"/api/devices/{i}/telnet", json={"allow": True, "confirm": True})
         assert r.status_code == 400 and "SSH key" in r.text, r.text
         return f"{up['step']}; Telnet refused for it afterwards"
+
+    # ---- wireless (AireOS controller + APs) ------------------------------------------------------
+    wlc = FakeWLC("FCW2235M0AB", user="admin", password="cisco123")
+
+    @check("AireOS controller: added by IP (User:/Password: in the session) -> pre-config one command at a time + "
+           "saved -> backup -> compliant")
+    def _():
+        ip = "127.0.0.38"
+        REGISTRY[ip] = wlc
+        r = c.post("/api/devices", json={"ip": ip, "username": "admin", "password": "cisco123", "wlc": True})
+        assert r.status_code == 200, r.text
+        d = r.json()
+        assert d["os_type"] == "aireos" and d["role"] == "wireless_controller" and d["pid"] == "AIR-CT3504-K9", d
+        rows = c.post("/api/preview", json={"ids": [d["id"]]}).json()
+        assert rows[0]["problems"] == [] and "config sysname" in rows[0]["config"], rows
+        c.post("/api/provision", json={"ids": [d["id"]]})
+        wait_for(lambda: dev_state(ctx, serial=wlc.serial) in ("provisioned", "failed"), 120, 1, "WLC push")
+        d = ctx.db.find(serial=wlc.serial)
+        assert d["state"] == "provisioned", d["note"]
+        assert wlc.saved and wlc.sysname == d["hostname"] and "config network telnet disable" in wlc.running
+        assert any(ln.startswith("config snmp v3user create pandora ") for ln in wlc.running)
+        res = c.post(f"/api/devices/{d['id']}/compliance").json()
+        assert res["compliant"], res
+        return f"{d['hostname']} @ {d['ip']}: {d['note']}; compliant"
+
+    @check("AP: DHCP sees it, gives it nothing until selected -> option 43 = the controller -> joined -> named + "
+           "static IP through the controller -> provisioned; gone from the controller -> offline")
+    def _():
+        mac = "00:a2:ee:b1:12:34"
+        assert dsrv.handle(discover_pkt(mac, b"Cisco AP c2800")) is None  # seen, not touched
+        ap = ctx.db.find(mac=mac)
+        assert ap["role"] == "access_point" and ap["path"] == "capwap"
+        q = c.post("/api/provision", json={"ids": [ap["id"]]}).json()[0]
+        assert q["queued"], q
+        offer = dhcp.parse(dsrv.handle(discover_pkt(mac, b"Cisco AP c2800")))
+        w = ctx.db.find(serial=wlc.serial)
+        assert offer["options"][43] == dhcp.opt43_capwap([w["ip"]])
+        wlc.aps.append({"name": "APa2ee.b112.34", "model": "AIR-AP2802I-E-K9", "mac": mac, "ip": dsrv.leases[mac]})
+        c.post(f"/api/devices/{w['id']}/aps/scan")  # it joined: named and re-addressed through the controller
+        a = c.post("/api/preview", json={"ids": [ap["id"]]}).json()[0]
+        assert wlc.aps[0]["name"] == a["hostname"] and wlc.aps[0]["ip"] == a["mgmt_ip"], wlc.aps
+        c.post(f"/api/devices/{w['id']}/aps/scan")
+        ap = ctx.db.find(mac=mac)
+        assert ap["state"] == "provisioned" and ap["ip"] == a["mgmt_ip"], ap
+        det = c.get(f"/api/devices/{w['id']}").json()["wireless"]["aps"]
+        assert [x["id"] for x in det] == [ap["id"]]
+        wlc.aps.clear()
+        c.post(f"/api/devices/{w['id']}/aps/scan")
+        assert ctx.db.find(mac=mac)["reach"] == "offline"
+        wlc.aps.append({"name": a["hostname"], "model": "AIR-AP2802I-E-K9", "mac": mac, "ip": a["mgmt_ip"]})
+        c.post(f"/api/devices/{w['id']}/aps/scan")
+        return f"{a['hostname']} @ {a['mgmt_ip']} on {w['hostname']}"
+
+    @check("factory AireOS controller on the console: setup wizard answered (nothing typed) -> restarts -> SSH "
+           "merge -> provisioned")
+    def _():
+        CONSOLES["COM95"] = FakeWLC("FCW2235M0CD", factory=True)
+        r = console.probe("COM95")
+        assert r == {"console_state": "wizard", "os_type": "aireos"}, r
+        d = ctx.db.upsert(console_port="COM95", source="console", path="console", os_type="aireos")
+        assert d["role"] == "wireless_controller", d
+        q = c.post("/api/provision", json={"ids": [d["id"]]}).json()[0]
+        assert q["queued"], q
+        wait_for(lambda: ctx.db.device(d["id"])["state"] in ("provisioned", "failed"), 240, 1, "wizard + SSH")
+        d = ctx.db.device(d["id"])
+        assert d["state"] == "provisioned", d["note"]
+        fake = CONSOLES["COM95"]
+        assert fake.answers["name"] == d["hostname"] and fake.answers["ip"] == d["ip"] and fake.saved
+        return f"{d['hostname']} @ {d['ip']}: {d['note']}"
 
     # ---- summary --------------------------------------------------------------------------------
     ok = sum(1 for r in RESULTS if r[0])

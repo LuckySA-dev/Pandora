@@ -26,6 +26,9 @@ def parse_inventory(text: str) -> dict:
 
 
 def parse_sysdescr(descr: str) -> dict:
+    from .aireos import is_aireos
+    if is_aireos(descr):  # "Cisco Controller": the version is in sysinfo, not in sysDescr
+        return {"os_type": "aireos"}
     return {k: v for k, v in parse_show_version(descr).items() if k in ("os_type", "version")}
 
 
@@ -37,8 +40,12 @@ def parse_udi(udi: str) -> dict:
 
 def guess_path(device: dict) -> str:
     """Delivery matrix: console > PnP-capable > already configured (ssh) > IOS-XE ZTP > IOS AutoInstall."""
+    if device.get("role") == "access_point":
+        return "capwap"  # joins a controller; named and addressed through it (aireos.scan_aps)
     if device.get("console_port"):
         return "console"
+    if device.get("os_type") == "aireos":
+        return "ssh"  # no PnP/ZTP on AireOS; a factory controller is onboarded on its console (setup wizard)
     if "pnp" in (device.get("vendor_class") or "").lower():
         return "pnp"
     if device.get("source") in ("snmp", "cdp", "lldp"):

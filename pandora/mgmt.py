@@ -99,6 +99,10 @@ def plan(ctx, domains: list[dict], members: dict, edges: list[dict]) -> dict:
     ops, ops_vlan = ops_net(cfg), int(cfg["mgmt_vlan"])
     problems, out = [], {}
     members = {int(k): int(v) for k, v in members.items() if v not in (None, "")}
+    for i in [int(d["backbone"]) for d in domains] + list(members):
+        if i in devs and devs[i]["role"] in alloc.NO_PORTS:  # AireOS / CAPWAP: no SVI, trunk or route to push
+            problems.append(f"{devs[i]['hostname'] or i} is wireless: the management design is for switches and "
+                            "routers (a controller keeps its management interface, an AP follows its controller)")
 
     def ops_ip(i):
         r = db.q("SELECT mgmt_ip FROM allocations WHERE device_id=?", i)

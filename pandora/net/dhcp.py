@@ -51,6 +51,18 @@ def opt43_pnp(server_ip: str, port: int = 80) -> bytes:
     return f"5A1N;B2;K4;I{server_ip};J{port}".encode()
 
 
+def opt43_capwap(controllers: list[str]) -> bytes:
+    """Cisco lightweight APs: TLV type 0xf1, then the controllers' management addresses (4 bytes each)."""
+    ips = b"".join(ipaddress.IPv4Address(ip).packed for ip in controllers[:16])
+    return bytes([0xF1, len(ips)]) + ips
+
+
+def is_cisco_ap(vendor_class: str | None) -> bool:
+    """Option 60 of a Cisco AP: "Cisco AP c2800", "Cisco AP c9120", older "Airespace.AP1200"."""
+    v = (vendor_class or "").lower()
+    return v.startswith("cisco ap") or v.startswith("airespace")
+
+
 def info_from(req: dict) -> dict:
     o = req["options"]
     txt = lambda c: o.get(c, b"").decode("latin-1", "replace").strip("\0")

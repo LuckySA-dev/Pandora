@@ -5,7 +5,10 @@ import sqlite3
 
 from .config import ip_range
 
-ROLE_SHORT = {"switch_access": "sw", "router_edge": "rtr"}
+ROLE_SHORT = {"switch_access": "sw", "router_edge": "rtr", "wireless_controller": "wlc", "access_point": "ap"}
+# roles with no switch/router port to reserve: a controller is reached on its management interface, an AP through
+# the controller
+NO_PORTS = frozenset({"wireless_controller", "access_point"})
 
 # (PID regex, interface format). Unknown PID -> user must type the ports in the preview.
 PORT_TABLE = [
@@ -29,7 +32,15 @@ def model_kind(pid: str | None) -> str | None:
     pid = (pid or "").upper()
     if _SWITCH_PID.match(pid):
         return "switch"
+    if re.match(r"^AIR-CT|^AIR-CTVM", pid):
+        return "wireless_controller"
+    if re.match(r"^(AIR-[A-Z]*AP|C91\d\dAX)", pid):
+        return "access_point"
     return "router" if any(re.match(rx, pid) for rx, _ in ROUTER_PORTS) else None
+
+
+KIND_ROLE = {"switch": "switch_access", "router": "router_edge", "wireless_controller": "wireless_controller",
+             "access_point": "access_point"}
 
 
 def default_ports(pid: str | None, role: str, count: int) -> list[str] | None:
@@ -102,6 +113,8 @@ def guess_ports(dev, cfg) -> list[str] | None:
     """Reserved ports when the user named none. The port the laptop is cabled to, as the box itself named it over
     CDP (vars seen_port), always comes first: that is the PC's way in after pre-config. Then the model's last ports
     (factory boxes only: on an existing switch the last ports are often uplinks)."""
+    if dev["role"] in NO_PORTS:
+        return None
     count = int(cfg["reserved_port_count"]) if dev["role"] != "router_edge" else 1
     seen = (json.loads(dev.get("vars") or "{}")).get("seen_port")
     model = None if dev["path"] == "ssh" else default_ports(dev["pid"], dev["role"], int(cfg["reserved_port_count"]))
@@ -212,6 +225,15 @@ def guard(lines: list[str], reserved: list[str], mgmt_vlan: int, users: list[str
         if re.match(r"^(no\s+snmp-server\b|no\s+ip\s+ssh\b|crypto\s+key\s+zeroize|no\s+ip\s+domain[ -]name"
                     r"|no\s+ip\s+default-gateway)", line, re.I):
             bad.append(f"'{line}' removes PandoraBox's management access")
+        # AireOS: its management interface, SSH, PandoraBox's login and SNMP user, the box itself
+        m = re.match(r"^config\s+(?:mgmtuser\s+delete\s+(\S+)|snmp\s+v3user\s+delete\s+(\S+))", line, re.I)
+        if m and m.group(1) and m.group(1).lower() in users_l:
+            bad.append(f"'{line}' removes PandoraBox's login user")
+        elif m and m.group(2) and m.group(2).lower() != "default":  # "default" = the factory user, removed on purpose
+            bad.append(f"'{line}' removes an SNMP user PandoraBox may poll with")
+        elif re.match(r"^(config\s+network\s+ssh\s+disable|config\s+interface\s+(address|vlan|port)\s+management"
+                      r"|config\s+interface\s+delete\s+management|reset\s+system|clear\s+config)\b", line, re.I):
+            bad.append(f"'{line}' changes or cuts PandoraBox's way into the controller")
     return bad
 
 

@@ -39,7 +39,7 @@ def create_app(ctx, background=True) -> FastAPI:
             except Exception as e:
                 log.warning("SNMP inform receiver not started: %s", e)
             tasks += [asyncio.create_task(monitor.poll_forever(ctx)), asyncio.create_task(monitor.backup_forever(ctx)),
-                      asyncio.create_task(monitor.backbones_forever(ctx))]
+                      asyncio.create_task(monitor.backbones_forever(ctx)), asyncio.create_task(monitor.wlcs_forever(ctx))]
         yield
         for t in tasks:
             t.cancel()

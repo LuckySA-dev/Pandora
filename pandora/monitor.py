@@ -8,7 +8,7 @@ import logging
 import threading
 import time
 
-from . import alerts, compliance, snmp, status
+from . import access, alerts, compliance, snmp, status
 
 log = logging.getLogger("pandora.monitor")
 LAST: dict[int, dict] = {}  # device_id -> last SNMP sample (for "went down" transitions + dashboard)
@@ -86,6 +86,21 @@ async def backbones_forever(ctx, every=30):
                     log.info("backbone scan of %s: %s", d["id"], e)
 
 
+async def wlcs_forever(ctx, every=30):
+    """Wireless controllers: which APs joined them (aireos.scan_aps). Their APs are followed through them: an AP
+    is never polled itself."""
+    from . import aireos
+    while True:
+        await asyncio.sleep(every)
+        for d in ctx.wlcs():
+            # its SSH, not its SNMP: a controller whose SNMP doesn't answer still lists its APs
+            if d["os_type"] == "aireos" and await asyncio.to_thread(access.ssh_open, d["ip"]):
+                try:
+                    await asyncio.to_thread(aireos.scan_aps, ctx, d)
+                except Exception as e:
+                    log.info("AP scan of %s: %s", d["id"], e)
+
+
 async def poll_forever(ctx, every=60, parallel=16):
     sem = asyncio.Semaphore(parallel)  # devices at once; a dead one only costs its own timeout
 
@@ -100,7 +115,7 @@ async def poll_forever(ctx, every=60, parallel=16):
     while True:
         retry, now = float(ctx.cfg.get("offline_retry", OFFLINE_RETRY)), time.time()
         # an offline box (a single-NIC laptop cabled to another one, say) is asked again every few minutes only
-        due = [d for d in ctx.db.devices() if d["state"] == "provisioned" and d["ip"]
+        due = [d for d in ctx.db.devices() if d["state"] == "provisioned" and d["ip"] and d["role"] != "access_point"
                and (d["reach"] != "offline" or now - _LAST_TRY.get(d["id"], 0) >= retry)]
         for d in due:
             _LAST_TRY[d["id"]] = now
@@ -169,7 +184,7 @@ async def backup_forever(ctx, every=6 * 3600):
     while True:
         await asyncio.sleep(every)
         for d in ctx.db.devices():
-            if d["state"] == "provisioned" and d["ip"] and d["reach"] != "offline":  # no SSH timeouts on absent boxes
+            if d["state"] == "provisioned" and d["ip"] and d["reach"] != "offline" and d["role"] != "access_point":
                 await asyncio.to_thread(_backup_and_check, ctx, d["id"])
 
 

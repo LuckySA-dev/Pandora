@@ -13,6 +13,9 @@ DEFAULTS = {
     # PandoraBox's own SNMP engine ID (inform receiver). IOS sends SNMPv3 informs only to a remote engine it knows
     # (`snmp-server engineID remote` + a remote user): seen on IOL 17.18, 0 informs sent without them.
     "snmp_engine_id": "80001F8804" + b"pandora".hex(),
+    # AireOS setup wizard (factory controller on the console): its port for the management interface, the SSID it
+    # insists on creating, and the regulatory country (TH, US, ...: decides the radio channels that are legal)
+    "wlc_port": 1, "wlc_ssid": "PANDORA", "wlc_country": "US",
     "llm": {"provider": "claude", "model": "claude-opus-5-5", "ollama_url": "http://127.0.0.1:11434"},
 }
 

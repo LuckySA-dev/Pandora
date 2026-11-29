@@ -40,8 +40,9 @@ const STATUS_HINT = {
   drifted: "Its running config no longer matches what PandoraBox expects",
   configured: "Pre-configured; SNMP hasn't answered yet, so it isn't proven ready",
 };
-export const PATH_LABEL = { pnp: "PnP", ztp: "ZTP", autoinstall: "AutoInstall", console: "Console", ssh: "SSH" };
-export const ROLE_LABEL = { switch_access: "Access switch", router_edge: "Edge router" };
+export const PATH_LABEL = { pnp: "PnP", ztp: "ZTP", autoinstall: "AutoInstall", console: "Console", ssh: "SSH", capwap: "Via controller" };
+export const ROLE_LABEL = { switch_access: "Access switch", router_edge: "Edge router", wireless_controller: "Wireless controller", access_point: "Access point" };
+export const WIRELESS = new Set(["wireless_controller", "access_point"]);
 
 // state: a provisioning state, or a device's live status (d.status from the API, see status.py)
 export function stateBadge(state) {

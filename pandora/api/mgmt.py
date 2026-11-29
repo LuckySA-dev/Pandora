@@ -23,7 +23,8 @@ def router(ctx) -> APIRouter:
         return {**mgmt.current(ctx.db), "ops_subnet": str(mgmt.ops_net(ctx.cfg)), "ops_vlan": ctx.cfg["mgmt_vlan"],
                 "iface": ctx.cfg.get("iface", ""),
                 "devices": [{k: d[k] for k in ("id", "hostname", "ip", "pid", "role", "state")}
-                            for d in ctx.db.devices() if d["state"] == "provisioned"]}
+                            for d in ctx.db.devices() if d["state"] == "provisioned"
+                            and d["role"] not in ("wireless_controller", "access_point")]}
 
     @r.post("/suggest")
     async def suggest(body: dict):

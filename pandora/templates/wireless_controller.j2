@@ -1,0 +1,14 @@
+{# Cisco AireOS controller (aireos.py). One `config` command per line, each idempotent; sent one by one over SSH,
+   then `save config`. The factory wizard (console) already set the management interface's port and VLAN. #}
+config sysname {{ hostname }}
+config interface address management {{ mgmt_ip }} {{ netmask }} {{ gateway or server_ip }}
+config mgmtuser add {{ admin_user }} {{ admin_password }} read-write
+config mgmtuser password {{ admin_user }} {{ admin_password }}
+config network ssh enable
+config network telnet disable
+{# the factory SNMP v3 user and v1/v2c communities have well-known secrets #}
+config snmp v3user delete default
+config snmp community delete public
+config snmp community delete private
+config snmp v3user create {{ snmp_user }} readwrite hmacsha {{ "aescfb128" if snmp_level == "priv" else "none" }} {{ snmp_auth }}{% if snmp_level == "priv" %} {{ snmp_priv }}{% endif %}
+

@@ -25,6 +25,9 @@ PLATFORMS = {
               "strip": _VOLATILE},
     "ios": {"name": "Cisco IOS", "netmiko": "cisco_ios", "backup": "show running-config",
             "strip": _VOLATILE + [r"^! Configuration last modified by .*"]},
+    # wireless controllers (aireos.py): a flat list of `config` commands, no enable, no config mode
+    "aireos": {"name": "Cisco AireOS", "netmiko": "cisco_wlc_ssh", "backup": "show run-config commands",
+               "strip": [r"^\s*$", r"^\(.*\)\s*>", r"^Incorrect usage", r"^config time "]},
 }
 
 

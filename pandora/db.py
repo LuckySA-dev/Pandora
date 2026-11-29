@@ -87,6 +87,12 @@ _SECRET_RULES = [
     (r"^(enable (?:secret|password)) (?!\d )(?!<)\S+", r"\1 " + _HIDE),
     (r"(\bauth (?:sha|md5)) (?!<)\S+", r"\1 " + _HIDE),
     (r"(\bpriv (?:aes(?: \d+)?|des)) (?!<)\S+", r"\1 " + _HIDE),
+    # AireOS (aireos.py): a password or key is a positional word, so everything after the user name goes
+    (r"^(config mgmtuser (?:add|password) \S+) .+", r"\1 " + _HIDE),
+    (r"^(config snmp v3user create \S+) .+", r"\1 " + _HIDE),
+    (r"^(config snmp community create) .+", r"\1 " + _HIDE),
+    (r"^(config radius (?:auth|acct) add \d+ \S+ \d+ ascii) .+", r"\1 " + _HIDE),
+    (r"^(config wlan security wpa akm psk set-key (?:ascii|hex)) .+", r"\1 " + _HIDE),
 ]
 _SECRETS = [(re.compile(rx, re.M), rep) for rx, rep in _SECRET_RULES]
 
@@ -154,6 +160,9 @@ class DB:
             elif facts:
                 sets = ", ".join(f"{k}=?" for k in facts)
                 self.x(f"UPDATE devices SET {sets}, updated=? WHERE id=?", *facts.values(), now, row["id"])
+                row = self.device(row["id"])
+            if row["os_type"] == "aireos" and row["role"] == "switch_access" and row["state"] != "provisioned":
+                self.x("UPDATE devices SET role='wireless_controller' WHERE id=?", row["id"])  # default role only
                 row = self.device(row["id"])
             if row["state"] == "discovered" and (row["pid"] or row["os_type"]):
                 row = self.set_state(row["id"], "identified")

@@ -6,7 +6,8 @@ Last updated: 2026-11-26 (first day on real Cisco hardware; see "Real hardware b
 
 ## What the project is
 
-PandoraBox is one Windows-laptop program for pre-configuring factory **Cisco IOS / IOS-XE** gear:
+PandoraBox is one Windows-laptop program for pre-configuring factory **Cisco IOS / IOS-XE** gear, plus AireOS
+wireless controllers and the access points that join them (see "Wireless"):
 - discover (DHCP, PnP, CDP/LLDP, SNMP sweep, console) → inventory → the user selects → conflict-free pre-config (unique hostname + mgmt IP, 1-2 reserved mgmt ports on the mgmt VLAN)
 - delivery over PnP, ZTP, AutoInstall, console paste, or SSH merge (SSH already on → ask for credentials first)
 - day-2: backup + diff, compliance + fix, SNMPv3 polling and informs, problems, CDP topology, web terminal, AI agent (tool loop with approvals; Claude or Ollama)
@@ -29,6 +30,52 @@ Stack: Python 3.12, FastAPI, SQLite, netmiko/paramiko (pinned <5, see below), py
 - **Always use `.venv`.** The system Python has paramiko 5.1 and none of the pins; `run.ps1 -Preflight` (check `python` / `dependencies`) says so.
 - Code changes need a PandoraBox restart. The user repeatedly answered "restarted" without having done it: check the process start time (`Get-CimInstance Win32_Process -Filter "Name='python.exe'"`) before believing a fix is live.
 - The bench laptop: provisioning NIC `Ethernet` (Intel I219-LM) 10.99.0.1/24, Wi-Fi `10.110.x` for internet, Npcap installed, console cable usually on **COM7** (Tera Term often holds it; PandoraBox's watcher then logs "Access is denied", harmless).
+
+## Wireless: AireOS controllers + access points (2026-11-29)
+
+The user asked for it so every device in the lab is covered (they have AireOS controllers like the 3504, and APs).
+`pandora/aireos.py`, template `wireless_controller.j2`, roles `wireless_controller` / `access_point`, path `capwap`.
+- [x] **Controller (AireOS 3504 / 5520 / 8540 / vWLC)**. AireOS is not IOS: no enable or config mode, every command
+  starts with `config`, refusals are sentences without `%`, `save config` asks (y/n), backup is
+  `show run-config commands`. netmiko `cisco_wlc_ssh` (in-band `User:` / `Password:`).
+  - Found: SNMP sysDescr "Cisco Controller", Add by IP with the "wireless controller" tick (`wlc: true`), or its
+    console. `db.upsert` gives an AireOS row the controller role while it still has the default role.
+  - Pre-config (`wireless_controller.j2`): name, management address, PandoraBox's admin user, SSH on, Telnet off,
+    the factory SNMP v3 user `default` and communities `public` / `private` deleted, PandoraBox's SNMPv3 user.
+    Sent one command at a time (`aireos.send_lines`), each reply checked (`aireos.refused`, fail-closed, with the
+    few "already exists" / "does not exist" replies that mean "already as wanted"); a refusal comes back as a
+    `% Invalid (AireOS): ...` line so every existing caller sees it, and nothing is saved then.
+  - **Factory controller on the console**: `console.probe` recognizes the setup wizard and does not press RETURN
+    (it would accept a default). Onboarding answers it from a table (`aireos.WIZARD`: name, admin user, management
+    address/mask/router, VLAN 0, port `wlc_port`, DHCP server = PandoraBox, SSID `wlc_ssid`, country `wlc_country`);
+    an unknown question, or the same one twice (a refused answer), stops with that question in the note. Then it
+    waits for SSH on the new address (20 min) and merges the rest over SSH.
+  - Compliance `aireos.compare`: each intended `config` command must be in the running list (users/SNMP keys by
+    their first words; secrets are never shown back); the fix sends the missing ones.
+  - Guard (`alloc.guard`, agent + extra config): refuses `config network ssh disable`, deleting PandoraBox's user
+    or SNMP user, changing the management interface, `reset system`, `clear config`.
+  - Bug found by the simulator: `config sysname` changes the prompt, so `save config` waited for the old one
+    (ReadTimeout): `send_lines` re-learns the prompt first.
+- [x] **Access points** (any CAPWAP AP: Aironet 1800/2800/3800, Catalyst 9100):
+  - DHCP sees an AP by option 60 (`Cisco AP c2800`, `Airespace...`): role access point, path "Via controller".
+    Not selected = no answer at all, like every other box. Selected = option 43 TLV 0xf1 with the provisioned
+    controllers' addresses (`dhcp.opt43_capwap`), also when it asks again later.
+  - `monitor.wlcs_forever` reads each provisioned AireOS controller's `show ap summary` every 30 s
+    (`aireos.scan_aps`, columns cut at the header's dashes; also "Read AP list now" on the controller's page):
+    an unknown AP that joined is added (identified, untouched); a selected AP gets `config ap name` +
+    `config ap static-ip enable` (its allocated name and address) on the controller and is provisioned once it
+    shows up again with both; a provisioned AP is online while joined, offline + info problem when it left.
+    One scan per controller at a time (the loop and the button raced and renamed one AP twice: found in the sim).
+  - APs are never polled, backed up or compliance-checked themselves; they are left out of the management design.
+- UI: roles "Wireless controller" / "Access point", Add by IP tick, the controller's page lists its APs, an AP's
+  page shows its controller; no reserved-ports box, Telnet or K9 controls for wireless boxes.
+- Verified: 115 unit tests (13 in `tests/test_wireless.py`); simulator `mvp_check.py` with a fake AireOS
+  controller (SSH with in-band login, the wizard on a fake console) and a fake AP.
+- [ ] **Not yet on a real controller or AP.** Prompts, reply texts and `show ap summary` columns come from AireOS
+  8.x documentation and memory, not from a box: the first real run may need an extra wizard answer or reply
+  pattern (an unknown wizard question stops safely and says which). Not done: AireOS AutoInstall (TFTP config
+  with a checksum), SNMP traps from AireOS (polling only), WLANs/SSIDs/RADIUS in the Wizard, Catalyst 9800 as the
+  controller (IOS-XE; its APs would work with option 43 already, its `ap name ...` commands differ).
 
 ## Backbone, SNMP, live status, uplinks (2026-11-27)
 

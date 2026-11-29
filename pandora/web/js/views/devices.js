@@ -3,7 +3,7 @@ import { api } from "../api.js";
 import { createGrid } from "../grid.js";
 import { on } from "../live.js";
 import {
-  attempt, deviceName, dialog, html, PATH_LABEL, reachTag, render, ROLE_LABEL, sevPill, stateBadge, STATE_LABEL, STATES, toast,
+  attempt, deviceName, dialog, html, PATH_LABEL, reachTag, render, ROLE_LABEL, sevPill, stateBadge, STATE_LABEL, STATES, toast, WIRELESS,
 } from "../ui.js";
 
 const STEPS = ["Choose devices", "Role and template", "Review", "Claim"];
@@ -124,7 +124,8 @@ function review(ob) {
     <div class="scroll-x"><table class="table"><thead><tr><th>Device</th><th>Hostname</th><th>Mgmt IP</th><th>Reserved mgmt ports</th><th>Delivery</th><th>Check</th></tr></thead>
     <tbody>${ob.rows.map((r) => html`<tr>
       <td>${r.serial || r.pid || `#${r.id}`}</td><td>${r.hostname}</td><td>${r.mgmt_ip}</td>
-      <td><input data-ports="${r.id}" value="${(r.reserved_ports || []).join(", ")}" placeholder="${r.staged ? "Learned from the box after it boots" : "Gi1/0/47, Gi1/0/48"}" aria-label="Reserved ports" style="min-width:220px"></td>
+      <td>${WIRELESS.has(r.role) ? html`<span class="muted">none: ${r.role === "access_point" ? "set through its controller" : "its management interface"}</span>`
+        : html`<input data-ports="${r.id}" value="${(r.reserved_ports || []).join(", ")}" placeholder="${r.staged ? "Learned from the box after it boots" : "Gi1/0/47, Gi1/0/48"}" aria-label="Reserved ports" style="min-width:220px">`}</td>
       <td>${PATH_LABEL[r.path] || r.path}</td>
       <td>${r.problems.length ? html`<span style="color:var(--led-red)">${r.problems.join("; ")}</span>` : html`<span class="state"><span class="led green"></span>OK</span>`}</td></tr>
       <tr><td></td><td colspan="5"><details><summary class="muted">Configuration that will be sent</summary><pre class="config">${r.config}</pre></details></td></tr>`)}
@@ -177,19 +178,20 @@ async function sweep(reload) {
 async function addByIp(reload) {
   const r = await dialog({
     title: "Add a device by IP",
-    body: html`<p>For a switch or router that already runs a configuration but has no SNMP yet. PandoraBox logs in over SSH,
-      reads the model and software, and keeps the login in memory only.</p>
+    body: html`<p>For a switch, router or wireless controller that already runs a configuration but has no SNMP yet.
+      PandoraBox logs in over SSH, reads the model and software, and keeps the login in memory only.</p>
       <label class="field" for="ad-ip">IP address</label><input id="ad-ip" name="ip" placeholder="10.1.1.20" required>
       <label class="field" for="ad-u">Username</label><input id="ad-u" name="username" autocomplete="off" required>
       <label class="field" for="ad-p">Password</label><input id="ad-p" name="password" type="password" autocomplete="off" required>
       <label class="field" for="ad-s">Enable secret (if different)</label><input id="ad-s" name="secret" type="password" autocomplete="off">
-      <label class="check" style="margin-top:12px"><input type="checkbox" name="telnet">This box has no SSH: log in over Telnet</label>
+      <label class="check" style="margin-top:12px"><input type="checkbox" name="wlc">It is a wireless controller (AireOS: 3504, 5520, 8540, vWLC)</label>
+      <label class="check" style="margin-top:8px"><input type="checkbox" name="telnet">This box has no SSH: log in over Telnet</label>
       <p class="muted" style="margin-top:4px">Only for an IOS image without crypto (no K9 in its name), on the isolated provisioning network: Telnet sends the login in clear text. Its page then offers an upgrade to a K9 image, which turns SSH on and Telnet off.</p>`,
     actions: [{ label: "Cancel", value: false }, { label: "Log in and add", value: true, kind: "primary" }],
   });
   if (!r.value) return;
   toast(`Logging in to ${r.form.ip}…`);
-  const dev = await attempt(() => api.post("/api/devices", { ...r.form, telnet: r.form.telnet === "on", secret: r.form.secret || r.form.password }));
+  const dev = await attempt(() => api.post("/api/devices", { ...r.form, telnet: r.form.telnet === "on", wlc: r.form.wlc === "on", secret: r.form.secret || r.form.password }));
   if (dev) { toast(`Added ${dev.hostname || dev.ip}`, "ok"); reload(); }
 }
 

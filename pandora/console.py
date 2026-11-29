@@ -27,10 +27,23 @@ STATES = [  # order matters: first match on the tail of the output wins
 ]
 
 
+def aireos_wizard(text: str) -> bool:
+    """A factory AireOS controller waiting in its setup wizard. Its first question ("terminate autoinstall?") is
+    IOS's too, so that one counts only next to an AireOS banner."""
+    from . import aireos
+    q = aireos.wizard_prompt(text[-400:])
+    return bool(q and aireos.wizard_answer(q, {}) is not None
+                and (aireos.is_aireos(text) or not re.search(r"terminate autoinstall", q, re.I)))
+
+
 def classify(text: str) -> str:
     tail = text[-400:]
     if console_needs_login(tail):
         return "login"
+    if aireos_wizard(text):
+        return "wizard"
+    if re.search(r"\n\([^)\n]{1,40}\)\s*>\s*$", tail):
+        return "aireos"  # a configured controller: "(Cisco Controller) >"
     return next((name for name, rx in STATES if rx.search(tail)), "unknown")
 
 
@@ -158,9 +171,13 @@ def probe(port) -> dict:
         heard = con.read(quiet=2, limit=6)
         if ZTP_RUNNING.search(heard):
             return {"console_state": "ztp"}
+        if aireos_wizard(heard):  # RETURN would accept the wizard's default answer: don't press anything
+            return {"console_state": "wizard", "os_type": "aireos"}
         st, text = con.state()
         facts = {}
-        if st in ("priv", "user"):
+        if st in ("wizard", "aireos") or "Cisco Controller" in heard + text:
+            facts = {"os_type": "aireos"}
+        elif st in ("priv", "user"):
             con.send("terminal length 0")
             facts = con.facts()
         return {"console_state": st, **facts}

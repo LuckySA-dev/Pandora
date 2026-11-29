@@ -5,7 +5,7 @@ import socket
 # device_id -> {"username", "password", "secret"}. Session memory only: never written to db or logs.
 CREDS: dict[int, dict] = {}
 
-_LOGIN = re.compile(r"(user\s*name|login|password)\s*:\s*$", re.I)
+_LOGIN = re.compile(r"(user\s*name|^user|login|password)\s*:\s*$", re.I)  # AireOS asks "User:"
 
 
 def ssh_open(ip: str | None, port: int = 22, timeout: float = 2.0) -> bool:

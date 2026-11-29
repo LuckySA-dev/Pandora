@@ -113,7 +113,7 @@ def remember_console(ctx, port, r) -> dict:
     known = db.find(serial=facts.get("serial"), console_port=port)
     first = {} if known else {"source": "console", "path": "console"}
     dev = db.upsert(console_port=port, note=f"console: {r['console_state']}", **first, **facts)
-    if dev["state"] == "provisioned" and r["console_state"] in ("dialog", "autoinstall", "ztp"):
+    if dev["state"] == "provisioned" and r["console_state"] in ("dialog", "autoinstall", "ztp", "wizard"):
         dev = ctx.factory_again(dev, f"console shows the factory {r['console_state']}")
     return dev
 

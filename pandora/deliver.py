@@ -7,9 +7,9 @@ from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader
 
-from . import access, alloc, hostkeys, platforms, ports, snmp
+from . import access, aireos, alloc, hostkeys, platforms, ports, snmp
 from .identify import guess_path, parse_show_version
-from .net.dhcp import ip_opt, opt43_pnp
+from .net.dhcp import ip_opt, is_cisco_ap, opt43_capwap, opt43_pnp
 
 log = logging.getLogger("pandora.deliver")
 BOOT_PATHS = ("pnp", "ztp", "autoinstall")
@@ -33,6 +33,8 @@ class Ctx:
             a = alloc.allocate(self.db, self.cfg, device_id)
         except alloc.AllocError as e:
             return "", [str(e)], {}
+        if dev["role"] in alloc.NO_PORTS:
+            return self._render_wireless(dev, a)
         real = self.db.vars(device_id).get("cap_ifnames") or []  # what the box said it has (SSH/console probe)
         has = f" (this box has {alloc.summarize_ports(real)})" if real else ""
         if self.db.vars(device_id).get("staged"):
@@ -48,6 +50,9 @@ class Ctx:
         elif dev["role"] == "switch_access" and kind == "router":
             # the switch template needs VLANs, SVIs and switchports: a router has none of them
             problems.append(f"{dev['pid']} is a router: pick the role router_edge (Edge router), not switch_access")
+        elif kind in alloc.NO_PORTS or dev.get("os_type") == "aireos":
+            problems.append(f"{dev['pid'] or 'this box'} is a wireless {'access point' if kind == 'access_point' else 'controller'}"
+                            f": pick the role {alloc.KIND_ROLE.get(kind, 'wireless_controller')}")
         for key in ("admin_password", "snmp_auth", "snmp_priv"):
             if len(self.cfg.get(key) or "") < 8:
                 problems.append(f"env PANDORA_{key.upper()} missing or < 8 chars")
@@ -72,6 +77,36 @@ class Ctx:
         base = self.env.get_template("base.j2").render(**v) if a["reserved_ports"] or v.get("staged") else ""
         return base + role_text, problems, a
 
+    def _render_wireless(self, dev, a) -> tuple[str, list[str], dict]:
+        """A controller: its AireOS config. An AP: the commands its controller gets once it has joined (name and
+        management address); the AP itself is never logged in to."""
+        problems = [f"env PANDORA_{k.upper()} missing or < 8 chars" for k in ("admin_password", "snmp_auth", "snmp_priv")
+                    if len(self.cfg.get(k) or "") < 8]
+        kind = alloc.model_kind(dev["pid"])
+        if kind and alloc.KIND_ROLE[kind] != dev["role"]:
+            problems.append(f"{dev['pid']} is a {kind.replace('_', ' ')}: pick the role {alloc.KIND_ROLE[kind]}")
+        gateway = self.cfg["mgmt_gateway"] or self.cfg["server_ip"]
+        if dev["role"] == "access_point":
+            wlc = next(iter(self.wlcs()), None)
+            if not wlc:
+                problems.append("no wireless controller is provisioned yet: onboard the controller first")
+            cur = self.db.vars(dev["id"]).get("ap_name") or "<its name on the controller>"
+            lines = [f"config ap name {a['hostname']} {cur}",
+                     f"config ap static-ip enable {a['hostname']} {a['mgmt_ip']} {self.cfg['netmask']} {gateway}"]
+            head = f"! sent to the controller {wlc['hostname'] if wlc else '(none yet)'} once the AP has joined it\n"
+            return head + "\n".join(lines) + "\n", problems, a
+        if dev["os_type"] not in (None, "aireos"):
+            problems.append("the wireless controller role is for AireOS controllers (3504, 5520, 8540, vWLC)")
+        level = snmp.level(self.cfg, self.db.vars(dev["id"]))
+        v = {**self.cfg, "hostname": a["hostname"], "mgmt_ip": a["mgmt_ip"], "gateway": self.cfg["mgmt_gateway"],
+             "snmp_level": level or "priv", "snmp_user": snmp.user(self.cfg, level or "priv")}
+        return self.env.get_template("wireless_controller.j2").render(**v), problems, a
+
+    def wlcs(self) -> list[dict]:
+        """Provisioned controllers APs are sent to (DHCP option 43), the first one first."""
+        return [d for d in self.db.devices() if d["role"] == "wireless_controller" and d["state"] == "provisioned"
+                and d["ip"]]
+
     def preview(self, ids, role=None, ports: dict | None = None, role_vars: dict | None = None) -> list[dict]:
         rows = []
         for i in ids:
@@ -88,7 +123,8 @@ class Ctx:
             dev = self.db.device(i)
             text, problems, a = self.render(i)
             rows.append({"id": i, "path": dev["path"] or guess_path(dev), "serial": dev["serial"], "pid": dev["pid"],
-                         **a, "config": text, "problems": problems, "staged": bool(self.db.vars(i).get("staged"))})
+                         **a, "config": text, "problems": problems, "staged": bool(self.db.vars(i).get("staged")),
+                         "role": dev["role"]})
         return rows
 
     # ---- queue -----------------------------------------------------------
@@ -107,7 +143,10 @@ class Ctx:
                 continue
             path = dev["path"] or guess_path(dev)
             dev = self.db.upsert(**{k: dev[k] for k in ("serial", "mac", "console_port", "ip") if dev[k]}, path=path)
-            if path != "console" and access.needs_credentials(dev):
+            if path == "capwap":  # an AP: nothing to log in to; DHCP sends it to the controller, the scan does the rest
+                self.db.set_state(i, "queued", "waiting for the AP to ask DHCP (power-cycle it if it gave up) and "
+                                  "join the controller")
+            elif path != "console" and access.needs_credentials(dev):
                 self.db.x("UPDATE devices SET path='ssh' WHERE id=?", i)  # already configured: merge over SSH
                 alloc.drop_default_ports(self.db, i)
                 self.db.set_state(i, "needs_credentials",
@@ -151,20 +190,26 @@ class Ctx:
         self.db.set_state(device_id, "queued", "credentials received")
         self.push_async(device_id)
 
-    def add_by_ssh(self, ip, creds, telnet=False) -> dict:
+    def add_by_ssh(self, ip, creds, telnet=False, wlc=False) -> dict:
         """Add an already-configured device by address + login (no SNMP needed): log in, read what it is.
-        telnet: the user says this box has no SSH (IOS without crypto); the login then goes in cleartext."""
+        telnet: the user says this box has no SSH (IOS without crypto); the login then goes in cleartext.
+        wlc: the user says it is an AireOS wireless controller (its SSH login asks User:/Password: itself)."""
 
         from .identify import parse_inventory
-        params = {"device_type": "cisco_ios_telnet" if telnet else "cisco_ios", "host": ip,
-                  "username": creds["username"], "password": creds["password"],
+        if wlc and telnet:
+            raise ValueError("a wireless controller is added over SSH only")
+        params = {"device_type": "cisco_ios_telnet" if telnet else "cisco_wlc_ssh" if wlc else "cisco_ios",
+                  "host": ip, "username": creds["username"], "password": creds["password"],
                   "secret": creds.get("secret") or creds["password"], "fast_cli": False, "conn_timeout": 10}
         known = self.db.find(ip=ip)
         pin = None if telnet else hostkeys.Pin(self, known and known["id"])
         with connect(params, pin) as conn:
             conn.enable()
-            ver = conn.send_command("show version")
-            facts = parse_show_version(ver)
+            ver = conn.send_command("show sysinfo" if wlc else "show version")
+            facts = aireos.parse_sysinfo(ver) if wlc else parse_show_version(ver)
+            if wlc and facts.get("os_type") != "aireos":
+                raise RuntimeError("it answered, but not as an AireOS controller (no `show sysinfo`): add it "
+                                   "without the wireless controller tick")
             facts.update({k: v for k, v in parse_inventory(conn.send_command("show inventory")).items() if v})
             if telnet and not no_crypto(conn):
                 raise RuntimeError("its image has crypto (K9, or it knows `ip ssh`): it can run SSH, so Telnet is "
@@ -189,8 +234,9 @@ class Ctx:
         if telnet:  # proven above: no crypto on this image
             self.db.set_vars(dev["id"], {**self.db.vars(dev["id"]), "cap_ssh": False})
             self.allow_telnet(dev["id"], True, "added by IP over Telnet; no crypto confirmed")
-        self.db.audit("user", "added_by_ssh", {"id": dev["id"], "ip": ip})
-        self.check_confreg(dev["id"], ver)
+        self.db.audit("user", "added_by_ssh", {"id": dev["id"], "ip": ip, "wlc": wlc})
+        if not wlc:
+            self.check_confreg(dev["id"], ver)
         dev = self.db.device(dev["id"])
         self.emit("device", dev)
         return dev
@@ -272,9 +318,20 @@ class Ctx:
         self.db.x("UPDATE devices SET ip=NULL WHERE ip=? AND (mac IS NULL OR mac<>?)", ip, mac)
         if not known:
             facts["source"] = "dhcp"
+        ap = is_cisco_ap(info["vendor_class"])
+        if ap and (not known or known["state"] not in ("provisioned", "provisioning", "queued")):
+            facts.update(role="access_point", path="capwap")
         dev = self.db.upsert(**facts)
         if not dev["path"]:
             dev = self.db.upsert(mac=mac, path=guess_path(dev))
+        if dev["role"] == "access_point":
+            self.emit("device", dev)
+            # selected: sent to the controller(s). An AP keeps asking until it gets an answer; one not selected
+            # gets none (seen, not touched), like any other box.
+            wlcs = [w["ip"] for w in self.wlcs()]
+            if dev["state"] in ("queued", "provisioning", "provisioned") and wlcs:
+                return {43: opt43_capwap(wlcs)}
+            return None
         if wiped:
             dev = self.factory_again(dev, f"asked for DHCP as a factory box{' (PnP)' if pnp else ''}",
                                      path="pnp" if pnp else None)
@@ -608,6 +665,8 @@ class Ctx:
     def _push_console(self, dev):
         from . import console
         creds = access.CREDS.get(dev["id"])
+        if dev["role"] == "wireless_controller" or dev.get("os_type") == "aireos":
+            return self._push_console_aireos(dev, creds)
         with console.session(dev["console_port"]) as con:
             if not con.login(creds):
                 raise NeedCredentials()
@@ -628,6 +687,40 @@ class Ctx:
                 raise RuntimeError("; ".join(problems))
             errors = con.configure(text)
         self.finish(dev["id"], "console", not errors, "; ".join(errors) or "pasted + saved")
+
+    def _push_console_aireos(self, dev, creds):
+        """A factory controller sits in its setup wizard: answer it (name, admin user, management address), wait
+        for it to restart, then merge the rest over SSH. A configured one: log in (User:/Password:) and send the
+        commands one by one, then `save config`."""
+        from . import console
+        i = dev["id"]
+        text, problems, a = self.render(i)
+        if problems:
+            raise RuntimeError("; ".join(problems))
+        with console.session(dev["console_port"]) as con:
+            heard = con.read(quiet=2, limit=8)
+            if not console.aireos_wizard(heard):  # RETURN on a wizard question would accept its default
+                heard += con.send("", 2)
+            if console.aireos_wizard(heard):
+                hostkeys.forget(self, i, "console: factory controller, the wizard makes a new SSH key", resolve=False)
+                values = {**self.cfg, "hostname": a["hostname"], "mgmt_ip": a["mgmt_ip"],
+                          "gateway": self.cfg["mgmt_gateway"] or self.cfg["server_ip"]}
+                ok, note = aireos.run_wizard(con, values, first=heard)
+                if not ok:
+                    return self.finish(i, "console", False, note)
+            else:
+                if not aireos.console_login(con, creds):
+                    raise NeedCredentials()
+                errors = aireos.console_paste(con, text.splitlines())
+                return self.finish(i, "console", not errors, "; ".join(errors) or "pasted + saved")
+        # the wizard ran and the console is released: the controller restarts (several minutes on a 3504)
+        self.db.update(i, ip=a["mgmt_ip"], os_type="aireos")
+        self.db.x("UPDATE devices SET path='ssh' WHERE id=?", i)
+        self.db.set_state(i, "provisioning", f"{note}; waiting for SSH on {a['mgmt_ip']}")
+        self.emit("device", self.db.device(i))
+        if not self._wait_ssh(a["mgmt_ip"], 1200):
+            return self.finish(i, "console", False, f"the wizard ran, but SSH never answered on {a['mgmt_ip']}")
+        self._push_ssh(self.db.device(i))  # the rest: SNMPv3 user, telnet off, factory communities gone
 
     def uses_telnet(self, dev, ip=None) -> bool:
         """Telnet only where the user allowed it for this box (an IOS image without crypto has no SSH server) and
@@ -663,6 +756,8 @@ class Ctx:
 
     def ssh_config(self, dev, lines) -> str:
         with self.session(dev) as conn:
+            if dev.get("os_type") == "aireos":
+                return aireos.send_lines(conn, lines)  # no config mode; a refusal comes back as a `%` line
             conn.enable()
             # A "hostname" line changes the prompt mid-session, and netmiko would wait for the old one
             # (ReadTimeout). Leave config mode ourselves, re-learn the prompt, then save.
@@ -673,7 +768,11 @@ class Ctx:
             return out
 
     def probe(self, dev) -> tuple[str, dict]:
-        """`show version` plus what this image accepts, asked with IOS's own `?` help (nothing is configured)."""
+        """`show version` plus what this image accepts, asked with IOS's own `?` help (nothing is configured).
+        AireOS: `show sysinfo`, and no capabilities to ask (its template uses none)."""
+        if dev.get("os_type") == "aireos":
+            with self.session(dev) as conn:
+                return conn.send_command("show sysinfo"), {}
         with self.session(dev) as conn:
             conn.enable()
             ver = conn.send_command("show version")
@@ -707,7 +806,8 @@ class Ctx:
                 "its page, then upgrade it to a K9 image there" if telnet else ""))
         out, caps = self.probe(dev)
         self.check_confreg(dev["id"], out)
-        self.db.upsert(ip=dev["ip"], **{k: v for k, v in parse_show_version(out).items() if k != "hostname"})
+        facts = aireos.parse_sysinfo(out) if dev.get("os_type") == "aireos" else parse_show_version(out)
+        self.db.upsert(ip=dev["ip"], **{k: v for k, v in facts.items() if k != "hostname"})
         self.db.set_vars(dev["id"], {**self.db.vars(dev["id"]), **caps})
         text, problems, a = self.render(dev["id"])
         if problems:

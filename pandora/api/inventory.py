@@ -8,7 +8,7 @@ from collections import Counter
 from fastapi import APIRouter, Response
 from fastapi.responses import JSONResponse
 
-from .. import alerts, alloc, backbone, backup, compliance, hostkeys, monitor, ports, status, upgrade
+from .. import aireos, alerts, alloc, backbone, backup, compliance, hostkeys, monitor, ports, status, upgrade
 from ..deliver import ios_errors
 
 FILTERS = ("state", "path", "role", "source", "os_type")
@@ -105,7 +105,7 @@ def router(ctx):
             return JSONResponse({"error": "username and password required"}, 400)
         creds = {k: body.get(k) for k in ("username", "password", "secret")}
         try:  # telnet: the user ticked "this box has no SSH" (IOS without crypto); cleartext, their call
-            return ctx.add_by_ssh(ip, creds, telnet=body.get("telnet") is True)
+            return ctx.add_by_ssh(ip, creds, telnet=body.get("telnet") is True, wlc=body.get("wlc") is True)
         except Exception as e:
             return JSONResponse({"error": f"could not log in to {ip}: {type(e).__name__}: {e}"[:400]}, 502)
 
@@ -157,7 +157,35 @@ def router(ctx):
             "access": {k: ctx.db.vars(device_id).get(k) for k in ("telnet", "cap_ssh", "upgrade")},
             "backbone": backbone.active(ctx, device_id),
             "behind": behind(device_id),
+            "wireless": wireless(d),
         }
+
+    def wireless(d):
+        """A controller: the APs that joined it. An AP: the controller it joined, under which name and address."""
+        if d["role"] == "wireless_controller":
+            return {"aps": [{k: a[k] for k in ("id", "hostname", "pid", "ip", "state", "reach", "mac")}
+                            | {"ap_name": ctx.db.vars(a["id"]).get("ap_name")}
+                            for a in ctx.db.devices() if a["role"] == "access_point"
+                            and ctx.db.vars(a["id"]).get("wlc") == d["id"]]}
+        if d["role"] == "access_point":
+            v = ctx.db.vars(d["id"])
+            w = v.get("wlc") and ctx.db.device(v["wlc"])
+            return {"wlc": {"id": w["id"], "hostname": w["hostname"]} if w else None, "ap_name": v.get("ap_name"),
+                    "ap_ip": v.get("ap_ip")}
+        return None
+
+    @r.post("/devices/{device_id}/aps/scan")
+    def aps_scan(device_id: int):
+        """Read the controller's AP list now (it is read every 30 s anyway)."""
+        if err := missing(device_id):
+            return err
+        d = ctx.db.device(device_id)
+        if d["role"] != "wireless_controller" or d["os_type"] != "aireos" or d["state"] != "provisioned":
+            return JSONResponse({"error": "only a provisioned AireOS controller has an AP list"}, 400)
+        try:
+            return {"aps": aireos.scan_aps(ctx, d)}
+        except Exception as e:
+            return JSONResponse({"error": f"{type(e).__name__}: {e}"[:400]}, 502)
 
     def behind(device_id):
         """The provisioning backbone port this box is plugged into, if a backbone saw it."""
